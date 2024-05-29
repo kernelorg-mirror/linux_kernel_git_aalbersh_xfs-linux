@@ -136,6 +136,13 @@ struct xrep_inode {
 	/* Must we remove all access from this file? */
 	bool			zap_acls;
 
+	/*
+	 * Did we have to clear the fsverity flag while repairing the ondisk
+	 * inode?  If so, free the orphaned Merkle tree after reloading the
+	 * inode.
+	 */
+	bool			zap_verity;
+
 	/* Inode scanner to see if we can find the ftype from dirents */
 	struct xchk_iscan	ftype_iscan;
 	uint8_t			alleged_ftype;
@@ -542,14 +549,15 @@ xrep_dinode_nlinks(
 /* Fix any conflicting flags that the verifiers complain about. */
 STATIC void
 xrep_dinode_flags(
-	struct xfs_scrub	*sc,
-	struct xfs_dinode	*dip,
-	bool			isrt)
+	struct xrep_inode	*ri,
+	struct xfs_dinode	*dip)
 {
+	struct xfs_scrub	*sc = ri->sc;
 	struct xfs_mount	*mp = sc->mp;
 	uint64_t		flags2 = be64_to_cpu(dip->di_flags2);
 	uint16_t		flags = be16_to_cpu(dip->di_flags);
 	uint16_t		mode = be16_to_cpu(dip->di_mode);
+	bool			isrt = ri->rt_extents > 0;
 
 	trace_xrep_dinode_flags(sc, dip);
 
@@ -577,6 +585,24 @@ xrep_dinode_flags(
 		dip->di_nrext64_pad = 0;
 	else if (dip->di_version >= 3)
 		dip->di_v3_pad = 0;
+	if (!xfs_has_verity(mp) || !S_ISREG(mode))
+		flags2 &= ~XFS_DIFLAG2_VERITY;
+
+	/*
+	 * fs-verity does not work on zoned inodes or on realtime inodes
+	 * with a realtime allocation unit larger than a filesystem block.
+	 * The realtime flag cannot be cleared here because the file's data
+	 * is already stored on the realtime device, so the fsverity flag
+	 * has to go.  Free the orphaned Merkle tree past EOF once the inode
+	 * can be loaded again.
+	 */
+	if (IS_ENABLED(CONFIG_FS_VERITY) &&
+	    (flags & XFS_DIFLAG_REALTIME) && (flags2 & XFS_DIFLAG2_VERITY) &&
+	    (xfs_has_zoned(mp) || mp->m_sb.sb_rextsize > 1)) {
+		flags2 &= ~XFS_DIFLAG2_VERITY;
+		if (xfs_has_verity(mp) && S_ISREG(mode))
+			ri->zap_verity = true;
+	}
 
 	if (flags2 & XFS_DIFLAG2_METADATA) {
 		xfs_failaddr_t	fa;
@@ -1621,7 +1647,7 @@ xrep_dinode_core(
 	if (iget_error)
 		goto write;
 	xrep_dinode_nlinks(dip);
-	xrep_dinode_flags(sc, dip, ri->rt_extents > 0);
+	xrep_dinode_flags(ri, dip);
 	xrep_dinode_size(ri, dip);
 	xrep_dinode_extsize_hints(sc, dip);
 	xrep_dinode_zap_forks(ri, dip);
@@ -1658,6 +1684,22 @@ write:
 
 	if (iget_error)
 		return iget_error;
+
+	error = xchk_inode_setup_verity(sc);
+	if (error)
+		return error;
+
+	/*
+	 * If verity activation failed, the descriptor read above may have left
+	 * uptodate post-EOF folios in the page cache.  Drop them before
+	 * xrep_inode_verity frees the Merkle tree, as xchk_prepare_iscrub does
+	 * for the normal setup path.
+	 */
+	if (xchk_inode_verity_broken(sc->ip) || ri->zap_verity) {
+		xchk_ilock(sc, XFS_MMAPLOCK_EXCL);
+		truncate_inode_pages(VFS_I(sc->ip)->i_mapping,
+				XFS_ISIZE(sc->ip));
+	}
 
 	error = xchk_trans_alloc(sc, 0);
 	if (error)
@@ -1893,6 +1935,14 @@ xrep_inode_flags(
 	/* DAX only applies to files and dirs. */
 	if (!(S_ISREG(mode) || S_ISDIR(mode)))
 		sc->ip->i_diflags2 &= ~XFS_DIFLAG2_DAX;
+
+	/* DAX and fsverity do not mix. */
+	if (sc->ip->i_diflags2 & XFS_DIFLAG2_VERITY)
+		sc->ip->i_diflags2 &= ~XFS_DIFLAG2_DAX;
+
+	/* APPEND and fsverity do not mix. */
+	if (sc->ip->i_diflags2 & XFS_DIFLAG2_VERITY)
+		sc->ip->i_diflags &= ~XFS_DIFLAG_APPEND;
 }
 
 /*
@@ -2198,6 +2248,60 @@ xrep_inode_reset_dquots(
 # define xrep_inode_reset_dquots(sc)		(0)
 #endif
 
+/*
+ * Disable fsverity on this file and free the Merkle tree, which XFS stores
+ * in extents beyond EOF.  The stale Merkle tree page cache must have been
+ * dropped before calling this function.
+ */
+STATIC int
+xrep_inode_zap_verity(
+	struct xfs_scrub	*sc)
+{
+	struct inode		*inode = VFS_I(sc->ip);
+	struct xfs_mount	*mp = sc->mp;
+	int			error;
+
+	error = xfs_bunmapi_range(&sc->tp, sc->ip, 0,
+			XFS_B_TO_FSB(mp, XFS_ISIZE(sc->ip)), XFS_MAX_FILEOFF);
+	if (error)
+		return error;
+
+	sc->ip->i_diflags2 &= ~XFS_DIFLAG2_VERITY;
+	inode_set_flags(inode, 0, S_VERITY);
+
+	xfs_trans_log_inode(sc->tp, sc->ip, XFS_ILOG_CORE);
+	return 0;
+}
+
+/*
+ * If this file was a fsverity file, xchk_prepare_iscrub or xrep_dinode_core
+ * should have activated it.  If it's still not active, then there's something
+ * wrong with the verity descriptor, so turn verity off and free the orphaned
+ * Merkle tree that XFS keeps in extents beyond EOF.  We also free the Merkle
+ * tree if dinode repair had to clear the verity flag.
+ */
+STATIC int
+xrep_inode_verity(
+	struct xfs_scrub	*sc)
+{
+	struct xrep_inode	*ri = sc->buf;
+
+	/*
+	 * If we had to clear the fsverity flag while repairing the ondisk
+	 * inode or we failed to activate the fsverity descriptor, clear the
+	 * fsverity flag and free the orphaned Merkle tree that XFS stores
+	 * past EOF.
+	 */
+	if (!xchk_inode_verity_broken(sc->ip) && !(ri && ri->zap_verity))
+		return 0;
+
+	/*
+	 * The post-EOF verity folios were dropped by xchk_prepare_iscrub or
+	 * xrep_dinode_core before we got here.
+	 */
+	return xrep_inode_zap_verity(sc);
+}
+
 /* Repair an inode's fields. */
 int
 xrep_inode(
@@ -2246,6 +2350,15 @@ xrep_inode(
 		if (error)
 			return error;
 	}
+
+	/*
+	 * Disable fsverity if it cannot be activated.  Activation failure
+	 * prohibits the file from being opened, so there cannot be another
+	 * program with an open fd to what it thinks is a verity file.
+	 */
+	error = xrep_inode_verity(sc);
+	if (error)
+		return error;
 
 	/* Reconnect incore unlinked list */
 	error = xrep_inode_unlinked(sc);

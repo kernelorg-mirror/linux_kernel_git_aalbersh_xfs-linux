@@ -775,6 +775,14 @@ xfs_dinode_verify(
 		 */
 		if ((flags & XFS_DIFLAG_REALTIME) && mp->m_sb.sb_rextsize > 1)
 			return __this_address;
+
+		/*
+		 * fs-verity doesn't work on zoned filesystems, where all
+		 * data writes are directed to the sequential zones of the
+		 * realtime device.
+		 */
+		if (xfs_has_zoned(mp) && (flags & XFS_DIFLAG_REALTIME))
+			return __this_address;
 	}
 
 	if (xfs_has_zoned(mp) &&
