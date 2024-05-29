@@ -132,6 +132,14 @@ struct xchk_rt {
 	struct xfs_btree_cur	*refc_cur;
 };
 
+/* fsverity state on inode */
+enum xchk_verity_state {
+	XCHK_VERITY_OK = 0,	/* not a verity file, or activation worked */
+	XCHK_VERITY_BAD_DESC,	/* verity metadata is bad or missing */
+	XCHK_VERITY_BAD_FORK,	/* data fork is damaged, can't judge verity */
+	XCHK_VERITY_UNCHECKED,	/* this kernel can't validate verity metadata */
+};
+
 struct xfs_scrub {
 	/* General scrub state. */
 	struct xfs_mount		*mp;
@@ -193,6 +201,9 @@ struct xfs_scrub {
 	 * removing ZAPPED flags after a repair.
 	 */
 	unsigned int			healthy_mask;
+
+	/* fsverity activation state of the inode being scrubbed. */
+	enum xchk_verity_state		verity_state;
 
 	/* next time we want to cond_resched() */
 	struct xchk_relax		relax;

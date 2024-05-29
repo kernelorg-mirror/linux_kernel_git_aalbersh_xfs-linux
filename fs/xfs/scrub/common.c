@@ -38,12 +38,15 @@
 #include "xfs_rtrmap_btree.h"
 #include "xfs_bmap_util.h"
 #include "xfs_rtrefcount_btree.h"
+#include "xfs_health.h"
 #include "scrub/scrub.h"
 #include "scrub/common.h"
 #include "scrub/trace.h"
 #include "scrub/repair.h"
 #include "scrub/health.h"
 #include "scrub/tempfile.h"
+
+#include <linux/fsverity.h>
 
 /* Common code for the metadata scrubbers. */
 
@@ -1764,4 +1767,88 @@ xchk_inode_count_blocks(
 
 	return xfs_bmap_count_blocks(sc->tp, sc->ip, whichfork, nextents,
 			count);
+}
+
+/*
+ * If this inode has S_VERITY set on it, read the verity info and record in
+ * sc->verity_state whether activation failed and why.
+ *
+ * - ENODATA: the data fork was read successfully, but nothing is mapped past
+ *   EOF
+ * - EFSCORRUPTED: the data fork mappings could not be loaded
+ * - EINVAL, EMSGSIZE, ERANGE, EBADMSG: the descriptor was read and is
+ *   invalid. EBADMSG is also EFSBADCRC for a bad bmbt block checksum, so the
+ *   sickness check below catches that case.
+ * - EFBIG, EOPNOTSUPP, EPERM, ENOKEY, EKEYREJECTED, EKEYEXPIRED,
+ *   EKEYREVOKED, ENOPKG: this kernel cannot handle the file (too large for
+ *   the page size or 32-bit page cache, unsupported block size) or the
+ *   signature policy or keyring rejects it.
+ *
+ * If the data fork is damaged, we cannot tell if the verity metadata is bad,
+ * and we must not disable fsverity because the post-EOF Merkle tree could not
+ * be freed.
+ *
+ * Callers must hold the IOLOCK and must not hold the ILOCK or a transaction.
+ */
+int
+xchk_inode_setup_verity(
+	struct xfs_scrub	*sc)
+{
+	struct inode		*inode = VFS_I(sc->ip);
+	int			error;
+
+	sc->verity_state = XCHK_VERITY_OK;
+
+	if (!S_ISREG(inode->i_mode) || xfs_is_internal_inode(sc->ip))
+		return 0;
+
+	if (!fsverity_active(inode))
+		return 0;
+
+	error = fsverity_ensure_verity_info(inode);
+	switch (error) {
+	case 0:
+		/* fsverity is active */
+		return 0;
+	case -EFSCORRUPTED:
+		sc->verity_state = XCHK_VERITY_BAD_FORK;
+		return 0;
+	case -EFBIG:
+	case -EOPNOTSUPP:
+	case -EPERM:
+	case -ENOKEY:
+	case -EKEYREJECTED:
+	case -EKEYEXPIRED:
+	case -EKEYREVOKED:
+	case -ENOPKG:
+		sc->verity_state = XCHK_VERITY_UNCHECKED;
+		return 0;
+	case -ENODATA:
+	case -EINVAL:
+	case -EMSGSIZE:
+	case -ERANGE:
+	case -EBADMSG:
+		if (xfs_inode_has_sickness(sc->ip, XFS_SICK_INO_BMBTD |
+						   XFS_SICK_INO_BMBTD_ZAPPED)) {
+			sc->verity_state = XCHK_VERITY_BAD_FORK;
+		} else {
+			sc->verity_state = XCHK_VERITY_BAD_DESC;
+
+			/*
+			 * Repair will free the Merkle tree, invalidate them or
+			 * they would sit over a hole.
+			 * Scrub teardown releases the MMAPLOCK.
+			 */
+			if (xchk_could_repair(sc)) {
+				xchk_ilock(sc, XFS_MMAPLOCK_EXCL);
+				truncate_inode_pages(inode->i_mapping,
+						     XFS_ISIZE(sc->ip));
+			}
+		}
+		return 0;
+	default:
+		/* runtime errors */
+		return error;
+	}
+	return 0;
 }

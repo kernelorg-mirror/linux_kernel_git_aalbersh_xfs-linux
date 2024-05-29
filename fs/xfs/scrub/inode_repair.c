@@ -90,6 +90,11 @@
  *   fork data is inconsistent.  It is necessary to run the bmapbtd or bmapbta
  *   repair functions to recover the space mapping.
  *
+ * - fsverity is disabled and the Merkle tree is freed if the verity metadata
+ *   cannot be activated.  If the data fork is damaged, fsverity is left
+ *   enabled so that the bmapbtd repair reattaches the post-EOF Merkle tree to
+ *   a verity file; the verity metadata is checked again afterwards.
+ *
  * - ACLs will not be recovered if the attr fork is zapped or the extended
  *   attribute structure itself requires salvaging.
  *
@@ -135,6 +140,13 @@ struct xrep_inode {
 
 	/* Must we remove all access from this file? */
 	bool			zap_acls;
+
+	/*
+	 * Did we have to clear the fsverity flag while repairing the ondisk
+	 * inode?  If so, free the orphaned Merkle tree after reloading the
+	 * inode.
+	 */
+	bool			zap_verity;
 
 	/* Inode scanner to see if we can find the ftype from dirents */
 	struct xchk_iscan	ftype_iscan;
@@ -542,14 +554,15 @@ xrep_dinode_nlinks(
 /* Fix any conflicting flags that the verifiers complain about. */
 STATIC void
 xrep_dinode_flags(
-	struct xfs_scrub	*sc,
-	struct xfs_dinode	*dip,
-	bool			isrt)
+	struct xrep_inode	*ri,
+	struct xfs_dinode	*dip)
 {
+	struct xfs_scrub	*sc = ri->sc;
 	struct xfs_mount	*mp = sc->mp;
 	uint64_t		flags2 = be64_to_cpu(dip->di_flags2);
 	uint16_t		flags = be16_to_cpu(dip->di_flags);
 	uint16_t		mode = be16_to_cpu(dip->di_mode);
+	bool			isrt = ri->rt_extents > 0;
 
 	trace_xrep_dinode_flags(sc, dip);
 
@@ -587,6 +600,22 @@ xrep_dinode_flags(
 			flags2 &= ~XFS_DIFLAG2_METADATA;
 			dip->di_metatype = cpu_to_be16(XFS_METAFILE_UNKNOWN);
 		}
+	}
+
+	if (!xfs_has_verity(mp) || !S_ISREG(mode) ||
+	    (flags2 & XFS_DIFLAG2_METADATA) ||
+	    xfs_is_sb_inum(mp, sc->sm->sm_ino))
+		flags2 &= ~XFS_DIFLAG2_VERITY;
+
+	/*
+	 * The realtime flag cannot be cleared here because the file's data
+	 * is already stored on the realtime device, so the fsverity flag
+	 * has to go.
+	 */
+	if ((flags & XFS_DIFLAG_REALTIME) && (flags2 & XFS_DIFLAG2_VERITY) &&
+	    (xfs_has_zoned(mp) || mp->m_sb.sb_rextsize > 1)) {
+		flags2 &= ~XFS_DIFLAG2_VERITY;
+		ri->zap_verity = true;
 	}
 
 	dip->di_flags = cpu_to_be16(flags);
@@ -665,6 +694,17 @@ xrep_dinode_size(
 	case S_IFREG:
 		/* Regular files can't be larger than 2^63-1 bytes. */
 		dip->di_size = cpu_to_be64(size & ~(1ULL << 63));
+
+		/*
+		 * A verity inode with an impossible size cannot have valid
+		 * metadata.  Clear the flag so that iget can succeed, and let
+		 * xrep_inode_verity free the orphaned metadata.
+		 */
+		if ((be64_to_cpu(dip->di_flags2) & XFS_DIFLAG2_VERITY) &&
+		    be64_to_cpu(dip->di_size) > XFS_FSVERITY_MAX_DI_SIZE) {
+			dip->di_flags2 &= cpu_to_be64(~XFS_DIFLAG2_VERITY);
+			ri->zap_verity = true;
+		}
 		break;
 	case S_IFLNK:
 		/*
@@ -1621,7 +1661,7 @@ xrep_dinode_core(
 	if (iget_error)
 		goto write;
 	xrep_dinode_nlinks(dip);
-	xrep_dinode_flags(sc, dip, ri->rt_extents > 0);
+	xrep_dinode_flags(ri, dip);
 	xrep_dinode_size(ri, dip);
 	xrep_dinode_extsize_hints(sc, dip);
 	xrep_dinode_zap_forks(ri, dip);
@@ -1659,6 +1699,13 @@ write:
 	if (iget_error)
 		return iget_error;
 
+	if (ri->ino_sick_mask)
+		xfs_inode_mark_sick(sc->ip, ri->ino_sick_mask);
+
+	error = xchk_inode_setup_verity(sc);
+	if (error)
+		return error;
+
 	error = xchk_trans_alloc(sc, 0);
 	if (error)
 		return error;
@@ -1668,8 +1715,6 @@ write:
 		return error;
 
 	xchk_ilock(sc, XFS_ILOCK_EXCL);
-	if (ri->ino_sick_mask)
-		xfs_inode_mark_sick(sc->ip, ri->ino_sick_mask);
 	return 0;
 }
 
@@ -1890,8 +1935,25 @@ xrep_inode_flags(
 	if (!xfs_has_reflink(sc->mp) || !S_ISREG(mode))
 		sc->ip->i_diflags2 &= ~XFS_DIFLAG2_REFLINK;
 
+	/*
+	 * fsverity only applies to regular user files; these inodes should not
+	 * have a Merkle tree
+	 */
+	if (!S_ISREG(mode) || xfs_is_internal_inode(sc->ip)) {
+		sc->ip->i_diflags2 &= ~XFS_DIFLAG2_VERITY;
+		inode_set_flags(VFS_I(sc->ip), 0, S_VERITY);
+	}
+
 	/* DAX only applies to files and dirs. */
 	if (!(S_ISREG(mode) || S_ISDIR(mode)))
+		sc->ip->i_diflags2 &= ~XFS_DIFLAG2_DAX;
+
+	/*
+	 * DAX and fsverity do not mix.  Verity flags with bad verity metadata
+	 * were already cleared by xrep_inode_verity, so any remaining verity
+	 * flag is either valid or waiting for the data fork to be repaired.
+	 */
+	if (sc->ip->i_diflags2 & XFS_DIFLAG2_VERITY)
 		sc->ip->i_diflags2 &= ~XFS_DIFLAG2_DAX;
 }
 
@@ -2198,6 +2260,71 @@ xrep_inode_reset_dquots(
 # define xrep_inode_reset_dquots(sc)		(0)
 #endif
 
+STATIC int
+xrep_inode_clear_verity(
+	struct xfs_scrub	*sc)
+{
+	sc->ip->i_diflags2 &= ~XFS_DIFLAG2_VERITY;
+	inode_set_flags(VFS_I(sc->ip), 0, S_VERITY);
+
+	xfs_trans_log_inode(sc->tp, sc->ip, XFS_ILOG_CORE);
+	return xrep_roll_trans(sc);
+}
+
+STATIC int
+xrep_inode_zap_verity(
+	struct xfs_scrub	*sc)
+{
+	struct xfs_mount	*mp = sc->mp;
+	int			error;
+
+	if (S_ISREG(VFS_I(sc->ip)->i_mode) && !xfs_is_internal_inode(sc->ip)) {
+		error = xfs_bunmapi_range(&sc->tp, sc->ip, 0,
+				XFS_B_TO_FSB(mp, XFS_ISIZE(sc->ip)),
+				XFS_MAX_FILEOFF);
+		if (error)
+			return error;
+	}
+
+	return xrep_inode_clear_verity(sc);
+}
+
+static inline bool
+xrep_inode_can_unmap_verity(
+	struct xfs_scrub	*sc,
+	struct xrep_inode	*ri)
+{
+	if (xfs_inode_has_bigrtalloc(sc->ip))
+		return false;
+	if (ri->ino_sick_mask & XFS_SICK_INO_BMBTD_ZAPPED)
+		return false;
+	if (xfs_inode_has_sickness(sc->ip, XFS_SICK_INO_BMBTD |
+					   XFS_SICK_INO_BMBTD_ZAPPED))
+		return false;
+	return xfs_iread_extents(sc->tp, sc->ip, XFS_DATA_FORK) == 0;
+}
+
+STATIC int
+xrep_inode_verity(
+	struct xfs_scrub	*sc)
+{
+	struct xrep_inode	*ri = sc->buf;
+
+	/* xchk_inode_setup_verity dropped the Merkle trees in page cache */
+	if (sc->verity_state == XCHK_VERITY_BAD_DESC)
+		return xrep_inode_zap_verity(sc);
+
+	if (ri && ri->zap_verity) {
+		if (!xrep_inode_can_unmap_verity(sc, ri)) {
+			xfs_inode_set_eofblocks_tag(sc->ip);
+			return xrep_inode_clear_verity(sc);
+		}
+		return xrep_inode_zap_verity(sc);
+	}
+
+	return 0;
+}
+
 /* Repair an inode's fields. */
 int
 xrep_inode(
@@ -2231,6 +2358,10 @@ xrep_inode(
 	}
 
 	xfs_trans_ijoin(sc->tp, sc->ip, 0);
+
+	error = xrep_inode_verity(sc);
+	if (error)
+		return error;
 
 	/* If we found corruption of any kind, try to fix it. */
 	if ((sc->sm->sm_flags & XFS_SCRUB_OFLAG_CORRUPT) ||

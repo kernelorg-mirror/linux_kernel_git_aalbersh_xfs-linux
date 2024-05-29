@@ -36,6 +36,10 @@ xchk_prepare_iscrub(
 
 	xchk_ilock(sc, XFS_IOLOCK_EXCL);
 
+	error = xchk_inode_setup_verity(sc);
+	if (error)
+		return error;
+
 	error = xchk_trans_alloc(sc, 0);
 	if (error)
 		return error;
@@ -100,6 +104,8 @@ xchk_setup_inode(
 
 	if (xchk_need_intent_drain(sc))
 		xchk_fsgates_enable(sc, XCHK_FSGATES_DRAIN);
+
+	sc->verity_state = XCHK_VERITY_OK;
 
 	/* We want to scan the opened inode, so lock it and exit. */
 	if (sc->sm->sm_ino == 0 || sc->sm->sm_ino == I_INO(ip_in)) {
@@ -386,6 +392,28 @@ xchk_inode_flags2(
 
 	/* no large extent counts without the filesystem feature */
 	if ((flags2 & XFS_DIFLAG2_NREXT64) && !xfs_has_large_extent_counts(mp))
+		goto bad;
+
+	/* no verity iflag without the filesystem feature or on non-files */
+	if ((flags2 & XFS_DIFLAG2_VERITY) &&
+	    (!xfs_has_verity(mp) || !S_ISREG(mode)))
+		goto bad;
+
+	/* no verity iflag on metadata inodes */
+	if ((flags2 & XFS_DIFLAG2_VERITY) && xfs_is_internal_inode(sc->ip))
+		goto bad;
+
+	/* verity and DAX do not mix */
+	if ((flags2 & XFS_DIFLAG2_VERITY) && (flags2 & XFS_DIFLAG2_DAX))
+		goto bad;
+
+	/*
+	 * no verity iflag on realtime files that cannot support it, i.e.
+	 * zoned files and files with a realtime allocation unit larger
+	 * than a filesystem block
+	 */
+	if ((flags2 & XFS_DIFLAG2_VERITY) && (flags & XFS_DIFLAG_REALTIME) &&
+	    (xfs_has_zoned(mp) || mp->m_sb.sb_rextsize > 1))
 		goto bad;
 
 	return;
@@ -832,6 +860,12 @@ xchk_inode(
 	 */
 	if (S_ISREG(VFS_I(sc->ip)->i_mode))
 		xchk_inode_check_reflink_iflag(sc, I_INO(sc->ip));
+
+	if (sc->verity_state == XCHK_VERITY_BAD_DESC)
+		xchk_ino_set_corrupt(sc, sc->sm->sm_ino);
+
+	if (sc->verity_state == XCHK_VERITY_UNCHECKED)
+		xchk_ino_set_warning(sc, sc->sm->sm_ino);
 
 	xchk_inode_check_unlinked(sc);
 
