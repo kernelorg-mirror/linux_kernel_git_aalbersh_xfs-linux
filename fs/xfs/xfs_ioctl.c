@@ -49,6 +49,7 @@
 
 #include <linux/mount.h>
 #include <linux/fileattr.h>
+#include <linux/fsverity.h>
 
 /* Return 0 on success or positive error */
 int
@@ -563,6 +564,14 @@ xfs_ioctl_setattr_xflags(
 			return -EINVAL;
 
 		/*
+		 * fs-verity is incompatible with a realtime allocation unit
+		 * larger than a single filesystem block, so don't let a file be
+		 * converted to realtime while verity is being enabled.
+		 */
+		if (fsverity_is_building(VFS_IC(ip)))
+			return -EINVAL;
+
+		/*
 		 * If S_DAX is enabled on this file, we can only switch the
 		 * device if both support fsdax, and the zoned code does not.
 		 * We can't update S_DAX because there might be other threads
@@ -575,6 +584,17 @@ xfs_ioctl_setattr_xflags(
 		      mp->m_rtdev_targp->bt_daxdev == NULL)))
 			return -EINVAL;
 	}
+
+	/*
+	 * fs-verity is incompatible with DAX, and xfs_fsverity_begin_enable()
+	 * verified the inode was not DAX under the inode lock.  That lock is
+	 * dropped while the Merkle tree is built, so reject enabling DAX while
+	 * verity is being enabled.
+	 */
+	if ((fa->fsx_xflags & FS_XFLAG_DAX) &&
+	    !(ip->i_diflags2 & XFS_DIFLAG2_DAX) &&
+	    fsverity_is_building(VFS_IC(ip)))
+		return -EINVAL;
 
 	if (rtflag) {
 		/* If realtime flag is set then must have realtime device */

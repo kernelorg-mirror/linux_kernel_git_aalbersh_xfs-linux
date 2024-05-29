@@ -764,6 +764,17 @@ xfs_dinode_verify(
 			return __this_address;
 		if (!S_ISREG(mode))
 			return __this_address;
+		/*
+		 * fs-verity stores the Merkle tree past EOF, so it cannot
+		 * coexist with a realtime allocation unit larger than a single
+		 * filesystem block. This is because we remove any unwritten
+		 * extents beyond EOF for fs-verity inodes. The realtime inode
+		 * with larger extents could have EOF in the middle of the
+		 * extent. Enabling fsverity on such inode could lead to removal
+		 * of data before EOF.
+		 */
+		if ((flags & XFS_DIFLAG_REALTIME) && mp->m_sb.sb_rextsize > 1)
+			return __this_address;
 	}
 
 	if (xfs_has_zoned(mp) &&
