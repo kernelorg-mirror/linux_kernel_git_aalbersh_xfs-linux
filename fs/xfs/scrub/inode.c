@@ -21,11 +21,15 @@
 #include "xfs_rmap.h"
 #include "xfs_bmap_util.h"
 #include "xfs_rtbitmap.h"
+#include "xfs_health.h"
 #include "scrub/scrub.h"
 #include "scrub/common.h"
 #include "scrub/btree.h"
 #include "scrub/trace.h"
 #include "scrub/repair.h"
+#include "scrub/health.h"
+
+#include <linux/fsverity.h>
 
 /* Prepare the attached inode for scrubbing. */
 static inline int
@@ -866,6 +870,19 @@ xchk_inode(
 
 	if (sc->verity_state == XCHK_VERITY_UNCHECKED)
 		xchk_ino_set_warning(sc, sc->sm->sm_ino);
+
+	/*
+	 * If this is (or was) a verity inode, record that we checked its
+	 * verity state and clear any stale sickness.  After repair zaps
+	 * verity, S_VERITY is gone, so the sick bit is what tells us that
+	 * there is a stale health flag to clear.  Don't touch non-verity
+	 * inodes, and don't clear the sick bit while we cannot activate
+	 * fsverity.
+	 */
+	if (sc->verity_state == XCHK_VERITY_OK &&
+	    (fsverity_active(VFS_I(sc->ip)) ||
+	     xfs_inode_has_sickness(sc->ip, XFS_SICK_INO_FSVERITY)))
+		xchk_mark_healthy_if_clean(sc, XFS_SICK_INO_FSVERITY);
 
 	xchk_inode_check_unlinked(sc);
 
