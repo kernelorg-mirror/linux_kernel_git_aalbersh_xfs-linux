@@ -6,7 +6,42 @@
 #define __XFS_FSVERITY_H__
 
 #include "xfs_platform.h"
-#include <linux/fsverity.h>
+#include <linux/iomap.h>
+#include <linux/mempool.h>
+
+#ifdef CONFIG_FS_VERITY
+int xfs_fsverity_init(void);
+void xfs_fsverity_exit(void);
+bool xfs_fsverity_is_file_data(const struct xfs_inode *ip, loff_t offset);
+const struct iomap_read_ops *xfs_fsverity_read_ops(
+		const struct xfs_inode *ip, loff_t pos);
+#else
+static inline int xfs_fsverity_init(void)
+{
+	return 0;
+}
+static inline void xfs_fsverity_exit(void)
+{
+}
+static inline bool xfs_fsverity_is_file_data(const struct xfs_inode *ip,
+					    loff_t offset)
+{
+	return false;
+}
+static inline const struct iomap_read_ops *
+xfs_fsverity_read_ops(const struct xfs_inode *ip, loff_t pos)
+{
+	return NULL;
+}
+#endif	/* CONFIG_FS_VERITY */
+
+struct xfs_fsverity_ioend {
+	struct iomap_ioend	*ioend;
+	struct work_struct	work;
+};
+
+extern struct kmem_cache *xfs_fsverity_ioend_cache;
+extern mempool_t xfs_fsverity_ioend_pool;
 
 loff_t xfs_fsverity_metadata_offset(const struct xfs_inode *ip);
 bool xfs_fsverity_is_metadata(struct xfs_inode *ip, loff_t offset);
