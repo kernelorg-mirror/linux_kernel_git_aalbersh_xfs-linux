@@ -2,6 +2,7 @@
 #include <linux/fs.h>
 #include <linux/security.h>
 #include <linux/fscrypt.h>
+#include <linux/fsverity.h>
 #include <linux/fsnotify.h>
 #include <linux/fileattr.h>
 #include <linux/export.h>
@@ -208,6 +209,18 @@ static int fileattr_set_prepare(struct inode *inode,
 	 */
 	fa->flags &= ~FS_VERITY_FL;
 	fa->fsx_xflags &= ~FS_XFLAG_VERITY;
+
+	/*
+	 * FS_APPEND_FL is incompatible with fs-verity. FS_IOC_ENABLE_VERITY
+	 * rejects append-only files, also reject turning a verity file
+	 * append-only.
+	 *
+	 * Reject in both cases, after it has been sealed and while its Merkle
+	 * tree is being built.
+	 */
+	if ((fa->flags & FS_APPEND_FL) &&
+	    ((old_ma->flags & FS_VERITY_FL) || fsverity_is_building(inode)))
+		return -EPERM;
 
 	/*
 	 * Project Quota ID state is only allowed to change from within the init

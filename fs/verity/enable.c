@@ -238,6 +238,14 @@ static int enable_verity(struct file *filp,
 		err = -EEXIST;
 	} else if (fsverity_is_building(inode)) {
 		err = -EBUSY;
+	} else if (IS_APPEND(inode)) {
+		/*
+		 * The check in fsverity_ioctl_enable() is done without the
+		 * inode lock, so a concurrent FS_IOC_SETFLAGS could have set
+		 * S_APPEND in the meantime.  Recheck it here, serialized with
+		 * ->fileattr_set().
+		 */
+		err = -EPERM;
 	} else {
 		err = vops->begin_enable_verity(filp);
 		if (!err) {
